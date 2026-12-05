@@ -132,7 +132,7 @@ class FakeTarget:
     async def Markdown(self, text):
         return await self._record("Markdown", text)
 
-    async def Image(self, data, stream=False):
+    async def Image(self, data):
         return await self._record("Image", data)
 
 
@@ -468,6 +468,127 @@ def test_target_failure_isolation_and_bot():
     check("多目标: 错误通知发往可用目标",
           any("处理失败" in str(c.get("payload", "")) or "Webhook" in str(c.get("payload", ""))
               for c in tg.calls if c["method"] == "Text"), repr(tg.calls))
+
+
+def test_render_sends_image_with_core_signature():
+    png = b"\x89PNG\r\n\x1a\nfake-card-bytes"
+    adapter = FakeAdapter("qq", sends=["Html", "Markdown", "Text", "Image"])
+    main = make_main(FakeStorage(), adapters={"qq": adapter})
+    main.sdk.config.data["GitHubWebhook"]["render_card"] = True
+    main.sdk.module = {
+        "Takumi": types.SimpleNamespace(
+            render_html=lambda document, **kwargs: png),
+    }
+    config = {
+        "uuid": "render1", "schema_version": 2, "webhook_path": "/g1_render1",
+        "repo": "a/b", "events": ["push"], "webhook_secret": None,
+        "enabled": True, "secret_hint": None,
+        "platform": "qq", "target_type": "group", "target_id": "g1",
+        "targets": [
+            {"platform": "qq", "target_type": "group", "target_id": "g1", "bot_id": None},
+        ],
+    }
+    target = config["targets"][0]
+
+    asyncio.run(main._send_to_target(config, target, "push", push_event(), "a/b"))
+
+    images = [c for c in adapter.calls if c["method"] == "Image"]
+    fallbacks = [c for c in adapter.calls if c["method"] in ("Html", "Markdown")]
+    check("渲染: 卡片 PNG 按核心 Image(file) 签名发送",
+          images and images[0]["payload"] == png, repr(adapter.calls))
+    check("渲染: 发图成功不回退 Html/Markdown",
+          not fallbacks, repr(fallbacks))
+
+
+def _release_event(action, body, assets=None, release_id=4096):
+    return {
+        "action": action,
+        "release": {
+            "id": release_id,
+            "tag_name": "v0.9.9",
+            "body": body,
+            "assets": assets or [],
+        },
+        "repository": {"full_name": "a/b"},
+        "sender": {"login": "alice"},
+    }
+
+
+def _run_release_batch(events):
+    async def runner():
+        main = make_main(FakeStorage())
+        calls = []
+
+        async def capture(config, event_type, event_data, repo):
+            calls.append({
+                "event_type": event_type,
+                "event_data": event_data,
+                "repo": repo,
+            })
+
+        main._send_single_event = capture
+        config = {"uuid": "rel1", "target_id": "g1", "repo": "a/b"}
+        for event_data in events:
+            await main._queue_event(config, "release", event_data, "a/b")
+        await main._event_queue["rel1:a/b:release"]["task"]
+        return calls
+
+    return asyncio.run(runner())
+
+
+def test_release_queue_preserves_published_over_edited():
+    calls = _run_release_batch([
+        _release_event("published", "published body", [{"name": "old.zip"}]),
+        _release_event("released", "released body", [{"name": "released.zip"}]),
+        _release_event("edited", "edited body", [{"name": "new.zip"}]),
+    ])
+
+    check("发布队列: 同一批只发送 1 次", len(calls) == 1, repr(calls))
+    sent = calls[0] if calls else {}
+    event_data = sent.get("event_data", {})
+    release = event_data.get("release", {})
+    check("发布队列: published 不被 edited 覆盖",
+          sent.get("event_type") == "release"
+          and event_data.get("action") == "published", repr(event_data))
+    check("发布队列: release 数据取最新 edited",
+          release.get("body") == "edited body"
+          and release.get("assets") == [{"name": "new.zip"}], repr(release))
+
+
+def test_release_queue_edited_only_keeps_latest():
+    calls = _run_release_batch([
+        _release_event("edited", "first edit", [{"name": "first.zip"}]),
+        _release_event("edited", "second edit", [{"name": "second.zip"}]),
+    ])
+
+    check("发布队列: edited-only 只发送 1 次", len(calls) == 1, repr(calls))
+    sent = calls[0] if calls else {}
+    event_data = sent.get("event_data", {})
+    release = event_data.get("release", {})
+    check("发布队列: edited-only 保持最新 edited",
+          event_data.get("action") == "edited"
+          and release.get("body") == "second edit"
+          and release.get("assets") == [{"name": "second.zip"}], repr(event_data))
+
+
+def test_release_queue_does_not_promote_across_releases():
+    calls = _run_release_batch([
+        _release_event("published", "other release body",
+                       [{"name": "other.zip"}], release_id=5000),
+        _release_event("edited", "target release edit",
+                       [{"name": "target.zip"}], release_id=4096),
+    ])
+
+    check("发布队列: 跨 release 只发送 1 次", len(calls) == 1, repr(calls))
+    sent = calls[0] if calls else {}
+    event_data = sent.get("event_data", {})
+    release = event_data.get("release", {})
+    check("发布队列: 其他 release 的 published 不提升当前 edited",
+          event_data.get("action") == "edited", repr(event_data))
+    check("发布队列: 当前 edited 的 release 数据保持",
+          release.get("id") == 4096
+          and release.get("body") == "target release edit"
+          and release.get("assets") == [{"name": "target.zip"}], repr(release))
 
 
 def test_secret_hint_short_secret_masked():
@@ -973,6 +1094,10 @@ for test in [
     test_add_command_writes_v2_structure,
     test_list_command_uses_persisted_webhook_path,
     test_target_failure_isolation_and_bot,
+    test_render_sends_image_with_core_signature,
+    test_release_queue_preserves_published_over_edited,
+    test_release_queue_edited_only_keeps_latest,
+    test_release_queue_does_not_promote_across_releases,
     test_state_keys_isolated_per_target,
     test_secret_hint_short_secret_masked,
     test_api_auth_and_secret_masking,
