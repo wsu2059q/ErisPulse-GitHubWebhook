@@ -59,6 +59,8 @@ def format_message(event_type: str, event_data: dict) -> dict:
 
 
 class Main(BaseModule):
+    min_sdk_version = "2.10.0"
+
     def __init__(self):
         self.sdk = sdk
         self.logger = sdk.logger.get_child("GitHubWebhook")
