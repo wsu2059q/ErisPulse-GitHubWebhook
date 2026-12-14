@@ -62,7 +62,7 @@ def decide(event_type: str, event_data: dict, context: dict = None) -> Presentat
         return Presentation(skip=True)
 
     if event_type == "release":
-        if action in ("published", "prereleased", "released", "deleted"):
+        if action in ("published", "prereleased", "released"):
             return Presentation("full", announce=True)
         if action == "edited":
             edited_ctx = context.get("release_edited") or {}
